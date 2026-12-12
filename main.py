@@ -1,132 +1,190 @@
-import os, re, time, random, sqlite3, threading, requests
+import os, re, time, sqlite3, requests
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "change-this-secret")
+SECRET = os.environ["WEBHOOK_SECRET"]
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 DB = os.environ.get("DATABASE_PATH", "/tmp/gatcha.db")
 API = f"https://api.telegram.org/bot{TOKEN}"
+
 app = Flask(__name__)
+
+MENU = [
+    [{"text": "📤 Submit Video"}, {"text": "🎬 Discover Videos"}],
+    [{"text": "📁 My Submissions"}, {"text": "❓ Help"}]
+]
 
 def db():
     con = sqlite3.connect(DB)
-    con.execute("""CREATE TABLE IF NOT EXISTS tests (
+    con.execute("""CREATE TABLE IF NOT EXISTS submissions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        chat_id INTEGER, url TEXT, started REAL, duration INTEGER, finished REAL
+        chat_id INTEGER,
+        username TEXT,
+        url TEXT,
+        created REAL,
+        active INTEGER DEFAULT 1
     )""")
     con.commit()
     return con
 
-def send(chat_id, text, keyboard=None):
-    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+def send(chat_id, message, keyboard=None, inline=None):
+    data = {"chat_id": chat_id, "text": message}
     if keyboard:
-        payload["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True}
-    requests.post(f"{API}/sendMessage", json=payload, timeout=15)
+        data["reply_markup"] = {
+            "keyboard": keyboard,
+            "resize_keyboard": True
+        }
+    if inline:
+        data["reply_markup"] = {"inline_keyboard": inline}
+    requests.post(API + "/sendMessage", json=data, timeout=15).raise_for_status()
 
-def finish_test(chat_id, test_id, duration):
-    con = db()
-    row = con.execute("SELECT url, started FROM tests WHERE id=? AND chat_id=?",
-                      (test_id, chat_id)).fetchone()
-    if row and row[1] is not None:
-        con.execute("UPDATE tests SET finished=? WHERE id=?", (time.time(), test_id))
-        con.commit()
-        send(chat_id, f"⏱ Test timer finished ({duration} seconds).\n"
-                      f"This records elapsed test time only. It does NOT open or watch TikTok "
-                      f"or create a TikTok view.\nVideo: {row[0]}")
-    con.close()
+def get_url(text):
+    match = re.search(r"https?://\S+", text)
+    if not match:
+        return None
+    url = match.group(0).rstrip(".,)")
+    host = (urlparse(url).hostname or "").lower()
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return url
+    return None
 
-def handle_message(message):
-    chat_id = message["chat"]["id"]
+def handle(message):
+    chat = message["chat"]["id"]
     text = (message.get("text") or "").strip()
+    username = message.get("from", {}).get("username", "")
 
     if text.startswith("/start"):
-        send(chat_id,
+        send(chat,
              "👋 Welcome to GatchaViewsBot!\n\n"
-             "I can time and log a manual playback test. I do not automate TikTok viewing "
-             "or generate views.\n\n"
-             "Send /test followed by a TikTok URL to start a 40–60 second timer.\n"
-             "/history — recent test records\n/stats — your totals\n/help — commands")
-    elif text.startswith("/help"):
-        send(chat_id, "/test <TikTok URL> — start a 40–60 second timer\n"
-                      "/history — recent records\n/stats — totals\n"
-                      "/stop — stop the current timer\n\n"
-                      "The timer measures elapsed time only; it does not play the video.")
-    elif text.startswith("/test"):
-        match = re.search(r"https?://\S+", text)
-        if not match or not ("tiktok.com/" in match.group(0).lower()):
-            send(chat_id, "Please send: /test https://www.tiktok.com/@user/video/...")
+             "Share your TikTok videos and discover videos from other creators.\n\n"
+             "People choose voluntarily which videos to open and watch. "
+             "Views and engagement are not guaranteed or verified.",
+             MENU)
+
+    elif text == "📤 Submit Video" or text.startswith("/submit"):
+        url = get_url(text)
+        if not url:
+            send(chat,
+                 "📤 Send your TikTok link like this:\n"
+                 "/submit https://www.tiktok.com/@user/video/123456",
+                 MENU)
             return
-        duration = random.randint(40, 60)
+
         con = db()
-        cur = con.execute("INSERT INTO tests(chat_id,url,started,duration) VALUES(?,?,?,?)",
-                          (chat_id, match.group(0), time.time(), duration))
-        test_id = cur.lastrowid
+        count = con.execute(
+            "SELECT COUNT(*) FROM submissions WHERE chat_id=? AND active=1",
+            (chat,)
+        ).fetchone()[0]
+
+        if count >= 3:
+            con.close()
+            send(chat, "You can have up to 3 active submissions. Remove one before adding another.", MENU)
+            return
+
+        cur = con.execute(
+            "INSERT INTO submissions(chat_id,username,url,created) VALUES(?,?,?,?)",
+            (chat, username, url, time.time())
+        )
+        number = cur.lastrowid
         con.commit()
         con.close()
-        timer = threading.Timer(duration, finish_test, args=(chat_id, test_id, duration))
-        timer.daemon = True
-        timer.start()
-        send(chat_id, f"▶️ Manual playback-test timer started.\n"
-                      f"Target duration: {duration} seconds.\n"
-                      f"Open the video yourself in TikTok if you want to test playback.\n"
-                      f"I only measure the timer; I cannot verify TikTok watch time or views.\n"
-                      f"Test ID: {test_id}\nUse /stop to stop the timer.")
-    elif text.startswith("/stop"):
+
+        send(chat,
+             f"✅ Video submitted successfully!\nSubmission ID: {number}\n"
+             "Other users can now discover your link.",
+             MENU)
+
+    elif text == "🎬 Discover Videos" or text.startswith("/feed"):
         con = db()
-        row = con.execute("SELECT id, started FROM tests WHERE chat_id=? AND finished IS NULL "
-                          "ORDER BY id DESC LIMIT 1", (chat_id,)).fetchone()
-        if not row:
-            send(chat_id, "You don't have an active timer.")
-        else:
-            elapsed = max(0, int(time.time() - row[1]))
-            con.execute("UPDATE tests SET finished=? WHERE id=?", (time.time(), row[0]))
-            con.commit()
-            send(chat_id, f"Timer stopped. Elapsed: {elapsed} seconds. "
-                          "This is not verified TikTok watch time.")
+        videos = con.execute(
+            "SELECT id,username,url FROM submissions "
+            "WHERE active=1 AND chat_id<>? ORDER BY created DESC LIMIT 10",
+            (chat,)
+        ).fetchall()
         con.close()
-    elif text.startswith("/history"):
+
+        if not videos:
+            send(chat, "No other videos have been submitted yet. Invite more creators!", MENU)
+            return
+
+        buttons = []
+        for number, user, url in videos:
+            label = f"▶️ Video #{number}"
+            if user:
+                label += f" @{user}"
+            buttons.append([{"text": label, "url": url}])
+
+        send(chat,
+             "🎬 Discover community videos!\n\n"
+             "Tap a button to open a video on TikTok. Watching is voluntary.",
+             inline=buttons)
+
+    elif text == "📁 My Submissions" or text.startswith("/myvideos"):
         con = db()
-        rows = con.execute("SELECT id,url,started,duration,finished FROM tests "
-                           "WHERE chat_id=? ORDER BY id DESC LIMIT 10", (chat_id,)).fetchall()
+        videos = con.execute(
+            "SELECT id,url FROM submissions WHERE chat_id=? AND active=1",
+            (chat,)
+        ).fetchall()
         con.close()
-        if not rows:
-            send(chat_id, "No test records yet.")
-        else:
-            lines = ["Recent timer records:"]
-            for rid, url, started, duration, finished in rows:
-                state = "finished" if finished else "timer pending"
-                lines.append(f"#{rid} · target {duration}s · {state}\n{url}")
-            send(chat_id, "\n\n".join(lines))
-    elif text.startswith("/stats"):
+
+        if not videos:
+            send(chat, "You haven't submitted any videos yet.", MENU)
+            return
+
+        lines = ["📁 Your videos:"]
+        for number, url in videos:
+            lines.append(f"#{number}: {url}\nRemove: /remove {number}")
+        send(chat, "\n\n".join(lines), MENU)
+
+    elif text.startswith("/remove"):
+        parts = text.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            send(chat, "Use /remove followed by your submission ID.", MENU)
+            return
+
         con = db()
-        total, count = con.execute("SELECT COALESCE(SUM(CASE WHEN finished IS NOT NULL "
-                                   "THEN MIN(duration, CAST(finished-started AS INTEGER)) "
-                                   "ELSE 0 END),0), COUNT(*) FROM tests WHERE chat_id=?",
-                                   (chat_id,)).fetchone()
+        cur = con.execute(
+            "UPDATE submissions SET active=0 WHERE id=? AND chat_id=? AND active=1",
+            (int(parts[1]), chat)
+        )
+        con.commit()
         con.close()
-        send(chat_id, f"Your records: {count}\nCompleted timer seconds: {total}\n"
-                      "These are bot timer measurements, not TikTok analytics.")
+        send(chat, "✅ Video removed." if cur.rowcount else "Video not found.", MENU)
+
+    elif text == "❓ Help" or text.startswith("/help"):
+        send(chat,
+             "📤 Submit: /submit followed by your TikTok link\n"
+             "🎬 Discover: /feed\n"
+             "📁 Your videos: /myvideos\n"
+             "🗑 Remove: /remove ID\n\n"
+             "This platform helps creators discover shared videos. "
+             "It does not generate or guarantee views.",
+             MENU)
+
     else:
-        send(chat_id, "Use /help to see available commands.")
+        send(chat, "Choose an option from the menu or send /help.", MENU)
 
 @app.get("/")
-def health():
+def home():
     return jsonify(status="ok", bot="GatchaViewsBot")
 
-@app.post("/telegram/" + WEBHOOK_SECRET)
+@app.post("/telegram/" + SECRET)
 def webhook():
     update = request.get_json(silent=True) or {}
-    message = update.get("message")
-    if message:
+    if update.get("message"):
         try:
-            handle_message(message)
-        except Exception as exc:
-            app.logger.exception("Update handling failed: %s", exc)
+            handle(update["message"])
+        except Exception:
+            app.logger.exception("Message processing failed")
     return jsonify(ok=True)
 
 if __name__ == "__main__":
     if PUBLIC_URL:
-        requests.post(f"{API}/setWebhook",
-                      json={"url": f"{PUBLIC_URL}/telegram/{WEBHOOK_SECRET}"},
-                      timeout=20).raise_for_status()
+        requests.post(
+            API + "/setWebhook",
+            json={"url": PUBLIC_URL + "/telegram/" + SECRET},
+            timeout=20
+        ).raise_for_status()
+
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
